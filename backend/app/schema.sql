@@ -74,3 +74,4 @@ create table if not exists webhook_events (
 
 insert into chambers (id, name) values ('CH-04', 'FrostPay Chamber 04')
 on conflict (id) do nothing;
+alter table telemetry add column if not exists sig char(64);

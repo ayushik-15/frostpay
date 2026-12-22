@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "author": "Team Astro",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0 },
+    { "type": "wokwi-dht22", "id": "dht", "top": -130, "left": -150 },
+    { "type": "wokwi-slide-switch", "id": "door", "top": 60, "left": -160 },
+    { "type": "wokwi-slide-switch", "id": "mains", "top": 140, "left": -160, "attrs": { "value": "1" } },
+    { "type": "wokwi-relay-module", "id": "relay", "top": 20, "left": 180 },
+    { "type": "wokwi-led", "id": "led", "top": -80, "left": 340, "attrs": { "color": "green", "label": "UNLOCKED" } },
+    { "type": "wokwi-resistor", "id": "res", "top": 60, "left": 370, "attrs": { "value": "220" } }
+  ],
+  "connections": [
+    ["esp:TX", "$serialMonitor:RX", "", []],
+    ["esp:RX", "$serialMonitor:TX", "", []],
+    ["dht:VCC", "esp:3V3", "red", []],
+    ["dht:GND", "esp:GND.1", "black", []],
+    ["dht:SDA", "esp:15", "green", []],
+    ["door:1", "esp:GND.1", "black", []],
+    ["door:2", "esp:32", "blue", []],
+    ["door:3", "esp:3V3", "red", []],
+    ["mains:1", "esp:GND.1", "black", []],
+    ["mains:2", "esp:33", "orange", []],
+    ["mains:3", "esp:3V3", "red", []],
+    ["relay:VCC", "esp:5V", "red", []],
+    ["relay:GND", "esp:GND.2", "black", []],
+    ["relay:IN", "esp:26", "purple", []],
+    ["relay:COM", "esp:3V3", "red", []],
+    ["relay:NO", "led:A", "green", []],
+    ["led:C", "res:1", "black", []],
+    ["res:2", "esp:GND.2", "black", []]
+  ]
+}
