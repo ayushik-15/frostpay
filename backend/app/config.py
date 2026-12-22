@@ -7,6 +7,11 @@ class Settings(BaseSettings):
     mqtt_user: str
     mqtt_pass: str
     device_key: str
+    otp_secret: str
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+    razorpay_mock_mode: bool = False
     frontend_origin: str = "http://localhost:5173"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

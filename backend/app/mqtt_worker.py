@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 import uuid
 
 import paho.mqtt.client as mqtt
@@ -50,6 +51,28 @@ def store_reading(chamber_id, r):
                  r["seq"], r["temp"], r["door_open"], r["mains_ok"], linked)
 
 
+def send_unlock(chamber_id, cmd_id):
+    ts = int(time.time())
+    payload = json.dumps({"action": "UNLOCK", "cmd_id": cmd_id, "ts": ts,
+                          "sig": sign(f"UNLOCK|{chamber_id}|{cmd_id}|{ts}")})
+    info = client.publish(f"frostpay/{chamber_id}/command", payload, qos=1)
+    try:
+        info.wait_for_publish(timeout=5)
+        return info.is_published()
+    except (ValueError, RuntimeError):
+        return False
+
+
+def record_ack(chamber_id, ack):
+    if ack.get("status") != "UNLOCKED":
+        return
+    with db.pool.connection() as conn:
+        conn.execute("update unlock_events set acked_at=now() "
+                     "where cmd_id=%s and chamber_id=%s and acked_at is null",
+                     (ack.get("cmd_id"), chamber_id))
+    log.info("unlock %s confirmed by %s", ack.get("cmd_id"), chamber_id)
+
+
 def on_connect(client, userdata, flags, reason_code, properties):
     log.info("MQTT connect: %s", reason_code)
     client.subscribe([("frostpay/+/telemetry", 1), ("frostpay/+/status", 1),
@@ -65,7 +88,7 @@ def on_message(client, userdata, msg):
         elif kind == "status":
             device_status[chamber_id] = msg.payload.decode()
         else:
-            log.info("ack from %s: %s", chamber_id, msg.payload.decode())
+            record_ack(chamber_id, json.loads(msg.payload))
     except Exception:
         log.exception("failed to handle %s", msg.topic)
 

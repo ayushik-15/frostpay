@@ -75,3 +75,24 @@ create table if not exists webhook_events (
 insert into chambers (id, name) values ('CH-04', 'FrostPay Chamber 04')
 on conflict (id) do nothing;
 alter table telemetry add column if not exists sig char(64);
+
+create table if not exists payments (
+    id            bigserial primary key,
+    booking_id    uuid not null references bookings(id),
+    order_id      text not null,
+    payment_id    text not null unique,
+    amount_paise  integer not null,
+    source        text not null,
+    verified_at   timestamptz not null default now()
+);
+
+create table if not exists access_codes (
+    booking_id       uuid primary key references bookings(id),
+    code_hash        char(64) not null,
+    expires_at       timestamptz not null,
+    failed_attempts  integer not null default 0,
+    used_at          timestamptz
+);
+
+alter table unlock_events add column if not exists cmd_id text;
+create unique index if not exists unlock_events_cmd_id on unlock_events (cmd_id);

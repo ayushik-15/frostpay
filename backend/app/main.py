@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from . import db, mqtt_worker
+from . import bookings, db, mqtt_worker
 from .config import settings
 
 
@@ -21,6 +21,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(bookings.router)
 
 
 @app.get("/health")
@@ -30,6 +31,7 @@ def health():
     return {
         "status": "ok",
         "service": "frostpay-api",
+        "payments": "mock" if bookings.mock_mode() else "razorpay",
         "mqtt": mqtt_worker.client.is_connected(),
         "devices": mqtt_worker.device_status,
     }

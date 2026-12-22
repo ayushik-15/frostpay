@@ -85,6 +85,15 @@ void onMessage(String& topic, String& payload) {
   JsonDocument cmd;
   if (deserializeJson(cmd, payload) || cmd["action"] != "UNLOCK") return;
 
+  
+  bool sigOk = (sign(message) == String(cmd["sig"] | ""));
+  long age = (long)time(nullptr) - (long)ts;
+  if (!sigOk || labs(age) > 60) {
+    Serial.printf("Rejected unlock (sigOk=%d, dev_ts=%lu, cmd_ts=%lu, age=%ld)\n",
+                  sigOk, (unsigned long)time(nullptr), (unsigned long)ts, age);
+    return;
+  }
+
   digitalWrite(RELAY_PIN, HIGH);
   unlockedAt = millis();
 
