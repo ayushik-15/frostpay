@@ -10,9 +10,11 @@ from .config import settings
 async def lifespan(app: FastAPI):
     live.set_loop(asyncio.get_running_loop())
     db.open_pool()
+    judge.start()
     mqtt_worker.start()
     yield
     mqtt_worker.stop()
+    judge.stop()
     db.close_pool()
 
 

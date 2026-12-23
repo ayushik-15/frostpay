@@ -19,7 +19,7 @@ NOW = int(time.time())
 # ---------- pure logic ----------
 
 def r(ts, temp=12.0, door=0, mains=1):
-    return {"seq": ts, "ts": ts, "temp": temp, "door_open": door, "mains_ok": mains}
+    return {"seq": ts // 3, "epoch": 1, "linked": True, "ts": ts, "temp": temp, "door_open": door, "mains_ok": mains}
 
 
 def newest_first(rows):
@@ -55,11 +55,12 @@ def test_decide_ignores_time_before_booking_started():
     assert judge.decide(w, 100, [], 20) is None  # only 10 s of the breach was inside the booking
 
 
-def test_refund_is_pro_rata_per_started_hour_and_capped():
-    b = {"amount_paise": 24000, "crates": 5, "rate_paise": 200}
-    assert judge.refund_paise(b, 1800) == 1000
-    assert judge.refund_paise(b, 3601) == 2000
-    assert judge.refund_paise({**b, "amount_paise": 1500}, 99999) == 1500
+def test_refund_is_pro_rata_on_remaining_time():
+    b = {"amount_paise": 24000, "start_ts": 0, "end_ts": 86400}
+    assert judge.refund_paise(b, 21600) == 18000
+    assert judge.refund_paise(b, -5) == 24000
+    assert judge.refund_paise(b, 86399) == 100
+    assert judge.refund_paise(b, 86400) == 0
 
 
 # ---------- end to end against Postgres ----------
@@ -99,6 +100,12 @@ def wait_for(fn, timeout=8):
     return None
 
 
+def wipe():
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("truncate refunds, fault_events, unlock_events, access_codes, payments, "
+                     "webhook_events, telemetry, bookings cascade")
+
+
 @pytest.fixture(scope="module")
 def client():
     init_db.main()
@@ -134,7 +141,7 @@ def test_power_cut_refunds_the_farmer_exactly_once(client):
     assert verdict(client, bid) == "operator"
     out = wait_for(lambda: (o := client.get(f"/api/bookings/{bid}/outcome").json())["refund"]
                    and o["refund"]["status"] == "processed" and o)
-    assert out["refund"]["amount_paise"] == 1000  # 5 crates x Rs2 x 1 started hour
+    assert out["refund"]["amount_paise"] >= 23900  # nearly the whole booking was unused
     assert out["refund"]["razorpay_refund_id"].startswith("rfnd_mock_")
     assert "Mains" in out["fault"]["reason"]
     for i in range(3):
@@ -158,6 +165,8 @@ def test_door_left_open_after_farmer_unlock_is_user_fault_no_refund(client):
 
 
 def test_door_open_without_a_farmer_unlock_is_operator_fault(client):
+    with psycopg.connect(settings.database_url) as conn:  # else an earlier unlock makes this a bystander
+        conn.execute("delete from unlock_events")
     bid = new_booking(client)
     c = Chain(3)
     breach(c, NOW + 200, 24, door=1)
@@ -231,3 +240,90 @@ def test_lists_for_the_dashboards(client):
     assert len(client.get(f"/api/chambers/{CH}/bookings").json()) >= 4
     kinds = {e["kind"] for e in client.get(f"/api/chambers/{CH}/events").json()}
     assert kinds == {"operator", "user"}
+
+
+# ---------- hardening ----------
+
+def settle(client, booking_id):
+    time.sleep(0.5)
+    judge.evaluate(CH)
+    out = client.get(f"/api/bookings/{booking_id}/outcome").json()
+    return out["verdict"], out["refund"]
+
+
+def start(client, n=1):
+    wipe()
+    ids = [new_booking(client) for _ in range(n)]
+    return ids, int(time.time()) + 2
+
+
+def test_restart_does_not_join_epochs(client):
+    (bid,), t = start(client)
+    Chain(1).feed(t, 12.0)
+    time.sleep(0.3)
+    Chain(2).feed(t + 40, 12.0)
+    assert settle(client, bid) == (None, None)
+
+
+def test_unlinked_readings_are_ignored(client):
+    (bid,), t = start(client)
+    c = Chain(3)
+    for i in range(10):
+        c.prev = "f" * 64
+        c.feed(t + i * 3, 12.0)
+    assert settle(client, bid) == (None, None)
+
+
+def test_bystander_is_not_refunded_for_another_farmers_door(client):
+    (a, b), t = start(client, 2)
+    ack_unlock(a)
+    breach(Chain(4), t, 24, door=1)
+    assert settle(client, a) == ("user", None)
+    assert settle(client, b) == (None, None)
+
+
+def test_heat_just_after_door_closes_is_user_then_power_cut_upgrades(client):
+    (bid,), t = start(client)
+    ack_unlock(bid)
+    c = Chain(5)
+    c.feed(t, 4.0, door=1)
+    breach(c, t + 3, 24)
+    assert settle(client, bid) == ("user", None)
+    time.sleep(0.3)
+    breach(c, t + 30, 24, mains=0)
+    verdict_, refund = settle(client, bid)
+    assert verdict_ == "operator" and refund["amount_paise"] >= 23900
+
+
+def test_mains_cut_alone_refunds(client):
+    (bid,), t = start(client)
+    c = Chain(6)
+    for i in range(9):
+        c.feed(t + i * 3, 4.0, mains=0)
+    assert settle(client, bid)[0] == "operator"
+
+
+def test_live_refund_sends_idempotency_key_and_retries(client, monkeypatch):
+    (bid,), _ = start(client)
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("update bookings set razorpay_payment_id='pay_Real123' where id=%s", (bid,))
+    monkeypatch.setattr(settings, "razorpay_key_id", "rzp_test_x")
+    seen = []
+
+    def post(url, **kw):
+        seen.append(kw["headers"]["X-Refund-Idempotency"])
+        if len(seen) < 3:
+            raise RuntimeError("timeout")
+        return type("Res", (), {"raise_for_status": lambda s: None, "json": lambda s: {"id": "rfnd_live"}})()
+
+    monkeypatch.setattr(judge.httpx, "post", post)
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("insert into refunds (booking_id, amount_paise, status) values (%s,1000,'pending')", (bid,))
+    query = "select status, attempts from refunds where booking_id=%s"
+
+    def done():
+        with psycopg.connect(settings.database_url) as conn:
+            return conn.execute(query, (bid,)).fetchone() == ("processed", 3)
+
+    assert wait_for(done, timeout=20)
+    assert seen == [f"frostpay-refund-{bid}"] * 3

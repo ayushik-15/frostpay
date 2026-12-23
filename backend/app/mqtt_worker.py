@@ -41,10 +41,10 @@ def store_reading(chamber_id, r):
 
         cur = conn.execute(
             "insert into telemetry (chamber_id, epoch, seq, ts, temp, humidity, door_open, "
-            "mains_ok, prev_hash, hash, sig) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "mains_ok, prev_hash, hash, sig, linked) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
             "on conflict (chamber_id, epoch, seq) do nothing",
             (chamber_id, r["epoch"], r["seq"], r["ts"], r["temp"], r["humidity"],
-             bool(r["door_open"]), bool(r["mains_ok"]), r["prev_hash"], r["hash"], r["sig"]))
+             bool(r["door_open"]), bool(r["mains_ok"]), r["prev_hash"], r["hash"], r["sig"], linked))
 
     if cur.rowcount:
         log.info("seq=%s temp=%s door_open=%s mains_ok=%s linked=%s",

@@ -99,3 +99,8 @@ create unique index if not exists unlock_events_cmd_id on unlock_events (cmd_id)
 
 -- Milestone 4: the judge records one final verdict per booking
 alter table bookings add column if not exists verdict text;
+
+-- M4 hardening (additive)
+alter table telemetry add column if not exists linked boolean not null default true;
+alter table refunds add column if not exists attempts integer not null default 0;
+alter table refunds add column if not exists updated_at timestamptz not null default now();

@@ -30,18 +30,21 @@ _locks = {}
 # ---------- pure decision logic (unit tested) ----------
 
 def breach_window(readings, sla):
-    """readings newest first. The unbroken run above the SLA that ends at the newest reading."""
+    """readings newest first. The unbroken breach run that ends at the newest reading."""
     run = []
     for r in readings:
-        if float(r["temp"]) > sla:
-            run.append(r)
-        else:
+        breaching = float(r["temp"]) > sla or not r["mains_ok"]
+        # never judge unlinked readings, or join across a device restart or a gap
+        if not breaching or not r["linked"]:
             break
+        if run and (r["epoch"] != run[0]["epoch"] or r["seq"] != run[-1]["seq"] - 1):
+            break
+        run.append(r)
     return run
 
 
-def decide(window, start_ts, unlock_epochs, need_seconds):
-    """window newest first. Returns None until the breach is sustained, else (kind, reason, seconds)."""
+def decide(window, start_ts, unlock_epochs, need_seconds, history=(), other_unlocks=()):
+    """window newest first. Returns None (no ruling) or (kind, reason, seconds)."""
     w = [r for r in window if r["ts"] >= start_ts]  # only time the produce was actually booked in
     if not w:
         return None
@@ -50,18 +53,30 @@ def decide(window, start_ts, unlock_epochs, need_seconds):
         return None
     if any(not r["mains_ok"] for r in w):
         return "operator", "Mains power was cut during the breach", seconds
-    door_open = any(r["door_open"] for r in w)
-    opened_by_farmer = any(w[-1]["ts"] - UNLOCK_GRACE_S <= t <= w[0]["ts"] for t in unlock_epochs)
-    if door_open and opened_by_farmer:
+
+    first = w[-1]
+    # a door closed shortly before the breach still explains the heat
+    before = [r for r in history if r["linked"] and r["epoch"] == first["epoch"]
+              and 0 < first["ts"] - r["ts"] <= settings.door_grace_seconds]
+    door_times = [r["ts"] for r in [*w, *before] if r["door_open"]]
+    if not door_times:
+        return "operator", "Temperature rose above the SLA with door closed and power on: cooling failure", seconds
+
+    since = min(door_times) - UNLOCK_GRACE_S
+    if any(since <= t <= w[0]["ts"] for t in unlock_epochs):
         return "user", "Door was left open after the farmer's OTP unlock", seconds
-    if door_open:
-        return "operator", "Door was open with no farmer unlock: access control failed", seconds
-    return "operator", "Temperature rose above the SLA with door closed and power on: cooling failure", seconds
+    if any(since <= t <= w[0]["ts"] for t in other_unlocks):
+        return None  # another farmer's door: bystanders get neither blame nor refund
+    return "operator", "Door was open with no farmer unlock: access control failed", seconds
 
 
-def refund_paise(booking, seconds):
-    hours = max(1, math.ceil(seconds / 3600))  # billed per started hour, same as the booking
-    return min(booking["amount_paise"], booking["crates"] * booking["rate_paise"] * hours)
+def refund_paise(booking, breach_start_ts):
+    """Pro-rata share of the booking left unused from the start of the breach."""
+    total = max(1, booking["end_ts"] - booking["start_ts"])
+    remaining = max(0, booking["end_ts"] - max(booking["start_ts"], breach_start_ts))
+    if not remaining:
+        return 0
+    return min(booking["amount_paise"], max(100, round(booking["amount_paise"] * remaining / total)))
 
 
 # ---------- evaluation ----------
@@ -84,19 +99,21 @@ def evaluate(chamber_id):
 
 def _evaluate(chamber_id):
     need = settings.breach_seconds
-    limit = max(200, need // 3 * 2 + 100)  # readings arrive every ~3 s
+    limit = max(200, need // 3 * 2 + 100)
+    limit = max(limit, 2000)  # keeps earlier door readings in view during long breaches  # readings arrive every ~3 s
     with db.pool.connection() as conn:
         sla = float(conn.execute("select sla_max_c from chambers where id=%s",
                                  (chamber_id,)).fetchone()["sla_max_c"])
         readings = conn.execute(
-            "select epoch, seq, ts, temp, door_open, mains_ok from telemetry "
+            "select epoch, seq, ts, temp, door_open, mains_ok, linked from telemetry "
             "where chamber_id=%s order by epoch desc, seq desc limit %s",
             (chamber_id, limit)).fetchall()
         window = breach_window(readings, sla)
         bookings = conn.execute(
             "select id, crates, hours, rate_paise, amount_paise, "
-            "extract(epoch from starts_at)::bigint as start_ts from bookings "
-            "where chamber_id=%s and status='active' and verdict is null "
+            "extract(epoch from starts_at)::bigint as start_ts, "
+            "extract(epoch from ends_at)::bigint as end_ts from bookings "
+            "where chamber_id=%s and status='active' and (verdict is null or verdict='user') "
             "and starts_at <= now() and ends_at >= now()", (chamber_id,)).fetchall() if window else []
 
     seconds = window[0]["ts"] - window[-1]["ts"] if window else 0
@@ -107,45 +124,49 @@ def _evaluate(chamber_id):
 
     for b in bookings:
         with db.pool.connection() as conn:
-            unlocks = [r["t"] for r in conn.execute(
-                "select extract(epoch from acked_at)::bigint as t from unlock_events "
-                "where booking_id=%s and acked_at is not null", (b["id"],)).fetchall()]
-        ruling = decide(window, b["start_ts"], unlocks, need)
+            rows = conn.execute(
+                "select booking_id, extract(epoch from acked_at)::bigint as t from unlock_events "
+                "where chamber_id=%s and acked_at is not null", (chamber_id,)).fetchall()
+        own = [r["t"] for r in rows if r["booking_id"] == b["id"]]
+        others = [r["t"] for r in rows if r["booking_id"] != b["id"]]
+        ruling = decide(window, b["start_ts"], own, need, readings, others)
         if ruling:
-            rule(chamber_id, b, window[0]["seq"], *ruling)
+            breach_start = [r["ts"] for r in window if r["ts"] >= b["start_ts"]][-1]
+            rule(chamber_id, b, window[0]["seq"], breach_start, *ruling)
 
 
-def rule(chamber_id, booking, seq, kind, reason, seconds):
+def rule(chamber_id, booking, seq, breach_start, kind, reason, seconds):
+    # one farmer warning per booking; an operator verdict may replace it, and is then final
+    open_to = "verdict is null" if kind == "user" else "(verdict is null or verdict='user')"
     with db.pool.connection() as conn:
-        # claiming the verdict first makes this idempotent: only one caller ever gets past this
-        claimed = conn.execute("update bookings set verdict=%s where id=%s and verdict is null "
+        claimed = conn.execute(f"update bookings set verdict=%s where id=%s and {open_to} "
                                "returning id", (kind, booking["id"])).fetchone()
         if not claimed:
             return
         conn.execute("insert into fault_events (booking_id, chamber_id, kind, reason, telemetry_seq) "
                      "values (%s,%s,%s,%s,%s)", (booking["id"], chamber_id, kind, reason, seq))
-        refund = 0
-        if kind == "operator":
-            refund = refund_paise(booking, seconds)
+        refund = refund_paise(booking, breach_start) if kind == "operator" else 0
+        if refund:
             conn.execute("insert into refunds (booking_id, amount_paise, status) values (%s,%s,'pending') "
                          "on conflict (booking_id) do nothing", (booking["id"], refund))
     log.info("verdict %s for booking %s: %s", kind, booking["id"], reason)
     live.publish("verdict", {"booking_id": booking["id"], "chamber_id": chamber_id, "kind": kind,
                              "reason": reason, "seconds": seconds, "refund_paise": refund,
                              "telemetry_seq": seq})
-    if kind == "operator":
+    if refund:
         issue_refund(booking["id"])
 
 
 def razorpay_refund(payment_id, amount, booking_id):
-    if (not payment_id or payment_id.startswith("pay_mock_")
-            or settings.razorpay_mock_mode or not settings.razorpay_key_id):
+    if (not payment_id or payment_id.startswith("pay_mock_") or not settings.razorpay_key_id
+            or (settings.razorpay_mock_mode and not payment_id.startswith("pay_"))):
         return f"rfnd_mock_{secrets.token_hex(7)}"
     res = httpx.post(
         f"https://api.razorpay.com/v1/payments/{payment_id}/refund",
         auth=(settings.razorpay_key_id, settings.razorpay_key_secret),
+        headers={"X-Refund-Idempotency": f"frostpay-refund-{booking_id}"},
         json={"amount": amount, "speed": "normal", "receipt": str(booking_id),
-              "notes": {"reason": "ColdEscrow automatic refund: operator fault"}},
+              "notes": {"reason": "FrostPay automatic refund: operator fault"}},
         timeout=15)
     res.raise_for_status()
     return res.json()["id"]
@@ -154,8 +175,9 @@ def razorpay_refund(payment_id, amount, booking_id):
 def issue_refund(booking_id):
     with db.pool.connection() as conn:
         # only a 'pending' or 'failed' refund can be taken, so two threads never both call Razorpay
-        row = conn.execute("update refunds set status='processing' where booking_id=%s "
-                           "and status in ('pending','failed') returning amount_paise",
+        row = conn.execute("update refunds set status='processing', attempts=attempts+1, updated_at=now() "
+                           "where booking_id=%s and (status in ('pending','failed') or (status='processing' "
+                           "and updated_at < now() - interval '2 minutes')) returning amount_paise",
                            (booking_id,)).fetchone()
         if not row:
             return None
@@ -167,11 +189,46 @@ def issue_refund(booking_id):
         log.exception("refund failed for booking %s", booking_id)
         refund_id, status = None, "failed"
     with db.pool.connection() as conn:
-        conn.execute("update refunds set status=%s, razorpay_refund_id=%s where booking_id=%s",
+        conn.execute("update refunds set status=%s, razorpay_refund_id=%s, updated_at=now() "
+                     "where booking_id=%s",
                      (status, refund_id, booking_id))
     live.publish("refund", {"booking_id": booking_id, "status": status,
                             "amount_paise": row["amount_paise"], "refund_id": refund_id})
     return status
+
+
+# ---------- automatic retries ----------
+
+_stopping = threading.Event()
+
+
+def sweep():
+    # backoff after each attempt: 2s, 4s, 8s, 16s; also rescues rows left in processing
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select booking_id from refunds where attempts < %s and ("
+            "(status in ('pending','failed') and updated_at <= now() - power(2, attempts) * interval '1 second') "
+            "or (status='processing' and updated_at < now() - interval '2 minutes'))",
+            (settings.refund_max_retries,)).fetchall()
+    for row in rows:
+        issue_refund(row["booking_id"])
+
+
+def _sweep_loop():
+    while not _stopping.wait(1):
+        try:
+            sweep()
+        except Exception:
+            log.exception("refund sweep failed")
+
+
+def start():
+    _stopping.clear()
+    threading.Thread(target=_sweep_loop, daemon=True).start()
+
+
+def stop():
+    _stopping.set()
 
 
 # ---------- read APIs for the frontend ----------
