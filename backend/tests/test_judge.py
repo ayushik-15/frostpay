@@ -15,9 +15,6 @@ from app.main import app
 CH = "CH-04"
 NOW = int(time.time())
 
-
-# ---------- pure logic ----------
-
 def r(ts, temp=12.0, door=0, mains=1):
     return {"seq": ts // 3, "epoch": 1, "linked": True, "ts": ts, "temp": temp, "door_open": door, "mains_ok": mains}
 
@@ -46,13 +43,13 @@ def test_decide_power_cut_beats_open_door():
 def test_decide_user_fault_only_if_farmer_unlocked_recently():
     w = newest_first([r(1000, door=1), r(1030, door=1)])
     assert judge.decide(w, 0, [990], 20)[0] == "user"
-    assert judge.decide(w, 0, [1000 - 901], 20)[0] == "operator"  # unlock too long before
+    assert judge.decide(w, 0, [1000 - 901], 20)[0] == "operator"  
     assert judge.decide(w, 0, [], 20)[0] == "operator"
 
 
 def test_decide_ignores_time_before_booking_started():
     w = newest_first([r(0), r(100), r(110)])
-    assert judge.decide(w, 100, [], 20) is None  # only 10 s of the breach was inside the booking
+    assert judge.decide(w, 100, [], 20) is None  
 
 
 def test_refund_is_pro_rata_on_remaining_time():
@@ -62,8 +59,6 @@ def test_refund_is_pro_rata_on_remaining_time():
     assert judge.refund_paise(b, 86399) == 100
     assert judge.refund_paise(b, 86400) == 0
 
-
-# ---------- end to end against Postgres ----------
 
 class Chain:
     def __init__(self, n):
@@ -84,7 +79,6 @@ def breach(chain, start, seconds, **kw):
 
 
 def recover(chain, ts):
-    """End the outage so the next scenario starts from a healthy chamber (test clocks run ahead of real time)."""
     for i in range(2):
         chain.feed(ts + i * 3, 4.0)
     time.sleep(0.6)
@@ -141,7 +135,7 @@ def test_power_cut_refunds_the_farmer_exactly_once(client):
     assert verdict(client, bid) == "operator"
     out = wait_for(lambda: (o := client.get(f"/api/bookings/{bid}/outcome").json())["refund"]
                    and o["refund"]["status"] == "processed" and o)
-    assert out["refund"]["amount_paise"] >= 23900  # nearly the whole booking was unused
+    assert out["refund"]["amount_paise"] >= 23900  
     assert out["refund"]["razorpay_refund_id"].startswith("rfnd_mock_")
     assert "Mains" in out["fault"]["reason"]
     for i in range(3):
@@ -165,7 +159,7 @@ def test_door_left_open_after_farmer_unlock_is_user_fault_no_refund(client):
 
 
 def test_door_open_without_a_farmer_unlock_is_operator_fault(client):
-    with psycopg.connect(settings.database_url) as conn:  # else an earlier unlock makes this a bystander
+    with psycopg.connect(settings.database_url) as conn: 
         conn.execute("delete from unlock_events")
     bid = new_booking(client)
     c = Chain(3)
@@ -241,8 +235,6 @@ def test_lists_for_the_dashboards(client):
     kinds = {e["kind"] for e in client.get(f"/api/chambers/{CH}/events").json()}
     assert kinds == {"operator", "user"}
 
-
-# ---------- hardening ----------
 
 def settle(client, booking_id):
     time.sleep(0.5)

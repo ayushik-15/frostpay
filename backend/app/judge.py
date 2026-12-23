@@ -1,11 +1,3 @@
-"""Milestone 4: the judge.
-
-After every stored reading we look at the current run of readings above the SLA.
-Once a run lasts BREACH_SECONDS, every active booking gets one final verdict:
-  operator fault -> automatic pro-rata refund
-  user fault     -> no refund, the farmer is alerted
-Only signed, hash-chained readings are ever judged (they are verified before storage).
-"""
 import logging
 import math
 import secrets
@@ -22,19 +14,15 @@ from .config import settings
 log = logging.getLogger("uvicorn.error")
 router = APIRouter()
 
-UNLOCK_GRACE_S = 900  # an unlock up to 15 min before the breach still counts as "the farmer's door"
+UNLOCK_GRACE_S = 900  
 _executor = ThreadPoolExecutor(max_workers=2)
 _locks = {}
 
 
-# ---------- pure decision logic (unit tested) ----------
-
 def breach_window(readings, sla):
-    """readings newest first. The unbroken breach run that ends at the newest reading."""
     run = []
     for r in readings:
         breaching = float(r["temp"]) > sla or not r["mains_ok"]
-        # never judge unlinked readings, or join across a device restart or a gap
         if not breaching or not r["linked"]:
             break
         if run and (r["epoch"] != run[0]["epoch"] or r["seq"] != run[-1]["seq"] - 1):
@@ -44,8 +32,7 @@ def breach_window(readings, sla):
 
 
 def decide(window, start_ts, unlock_epochs, need_seconds, history=(), other_unlocks=()):
-    """window newest first. Returns None (no ruling) or (kind, reason, seconds)."""
-    w = [r for r in window if r["ts"] >= start_ts]  # only time the produce was actually booked in
+    w = [r for r in window if r["ts"] >= start_ts] 
     if not w:
         return None
     seconds = w[0]["ts"] - w[-1]["ts"]
@@ -55,7 +42,6 @@ def decide(window, start_ts, unlock_epochs, need_seconds, history=(), other_unlo
         return "operator", "Mains power was cut during the breach", seconds
 
     first = w[-1]
-    # a door closed shortly before the breach still explains the heat
     before = [r for r in history if r["linked"] and r["epoch"] == first["epoch"]
               and 0 < first["ts"] - r["ts"] <= settings.door_grace_seconds]
     door_times = [r["ts"] for r in [*w, *before] if r["door_open"]]
@@ -66,20 +52,16 @@ def decide(window, start_ts, unlock_epochs, need_seconds, history=(), other_unlo
     if any(since <= t <= w[0]["ts"] for t in unlock_epochs):
         return "user", "Door was left open after the farmer's OTP unlock", seconds
     if any(since <= t <= w[0]["ts"] for t in other_unlocks):
-        return None  # another farmer's door: bystanders get neither blame nor refund
+        return None 
     return "operator", "Door was open with no farmer unlock: access control failed", seconds
 
 
 def refund_paise(booking, breach_start_ts):
-    """Pro-rata share of the booking left unused from the start of the breach."""
     total = max(1, booking["end_ts"] - booking["start_ts"])
     remaining = max(0, booking["end_ts"] - max(booking["start_ts"], breach_start_ts))
     if not remaining:
         return 0
     return min(booking["amount_paise"], max(100, round(booking["amount_paise"] * remaining / total)))
-
-
-# ---------- evaluation ----------
 
 def submit(chamber_id):
     _executor.submit(evaluate, chamber_id)
@@ -88,7 +70,7 @@ def submit(chamber_id):
 def evaluate(chamber_id):
     lock = _locks.setdefault(chamber_id, threading.Lock())
     if not lock.acquire(blocking=False):
-        return  # the next reading (3 s later) will evaluate again
+        return  
     try:
         _evaluate(chamber_id)
     except Exception:
@@ -100,7 +82,7 @@ def evaluate(chamber_id):
 def _evaluate(chamber_id):
     need = settings.breach_seconds
     limit = max(200, need // 3 * 2 + 100)
-    limit = max(limit, 2000)  # keeps earlier door readings in view during long breaches  # readings arrive every ~3 s
+    limit = max(limit, 2000)  
     with db.pool.connection() as conn:
         sla = float(conn.execute("select sla_max_c from chambers where id=%s",
                                  (chamber_id,)).fetchone()["sla_max_c"])
@@ -136,7 +118,6 @@ def _evaluate(chamber_id):
 
 
 def rule(chamber_id, booking, seq, breach_start, kind, reason, seconds):
-    # one farmer warning per booking; an operator verdict may replace it, and is then final
     open_to = "verdict is null" if kind == "user" else "(verdict is null or verdict='user')"
     with db.pool.connection() as conn:
         claimed = conn.execute(f"update bookings set verdict=%s where id=%s and {open_to} "
@@ -174,7 +155,6 @@ def razorpay_refund(payment_id, amount, booking_id):
 
 def issue_refund(booking_id):
     with db.pool.connection() as conn:
-        # only a 'pending' or 'failed' refund can be taken, so two threads never both call Razorpay
         row = conn.execute("update refunds set status='processing', attempts=attempts+1, updated_at=now() "
                            "where booking_id=%s and (status in ('pending','failed') or (status='processing' "
                            "and updated_at < now() - interval '2 minutes')) returning amount_paise",
@@ -197,13 +177,10 @@ def issue_refund(booking_id):
     return status
 
 
-# ---------- automatic retries ----------
-
 _stopping = threading.Event()
 
 
 def sweep():
-    # backoff after each attempt: 2s, 4s, 8s, 16s; also rescues rows left in processing
     with db.pool.connection() as conn:
         rows = conn.execute(
             "select booking_id from refunds where attempts < %s and ("
@@ -229,9 +206,6 @@ def start():
 
 def stop():
     _stopping.set()
-
-
-# ---------- read APIs for the frontend ----------
 
 @router.get("/api/chambers/{chamber_id}/bookings")
 def chamber_bookings(chamber_id: str):
@@ -276,7 +250,6 @@ def retry_refund(booking_id: uuid.UUID):
 
 @router.get("/api/chambers/{chamber_id}/chain")
 def chain(chamber_id: str, limit: int = 200, epoch: int | None = None):
-    """Raw chained readings, oldest first. Numbers are strings so the browser can rebuild each hash exactly."""
     with db.pool.connection() as conn:
         if epoch is None:
             row = conn.execute("select max(epoch) as e from telemetry where chamber_id=%s",

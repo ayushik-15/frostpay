@@ -1,13 +1,10 @@
-"""Live feed: in-memory chamber state and WebSocket fan-out.
 
-publish() is thread-safe, so the MQTT thread and the judge threads can call it.
-"""
 import asyncio
 import json
 
-loop = None      # the API's event loop, set at startup
-clients = set()  # connected WebSocket clients
-state = {}       # chamber_id -> {"latest": {...}, "breach": {...}, "status": "online"}
+loop = None      
+clients = set() 
+state = {}      
 
 
 def set_loop(event_loop):

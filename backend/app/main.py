@@ -36,7 +36,7 @@ async def live_feed(websocket: WebSocket):
     try:
         await websocket.send_text(live.snapshot())
         while True:
-            await websocket.receive_text()  # the feed is one-way; this just detects a disconnect
+            await websocket.receive_text()  
     except WebSocketDisconnect:
         pass
     finally:

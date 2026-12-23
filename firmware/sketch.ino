@@ -87,7 +87,7 @@ void onMessage(String& topic, String& payload) {
 
   uint32_t ts = cmd["ts"] | 0;
   String cmdId = String((const char*)(cmd["cmd_id"] | ""));
-  String message = String("UNLOCK|") + CHAMBER_ID + "|" + cmdId + "|" + ts;  // must match send_unlock() in mqtt_worker.py
+  String message = String("UNLOCK|") + CHAMBER_ID + "|" + cmdId + "|" + ts; 
   bool sigOk = (sign(message) == String(cmd["sig"] | ""));
   long age = (long)time(nullptr) - (long)ts;
   if (!sigOk || labs(age) > 60) {

@@ -45,7 +45,6 @@ def hmac_hex(key, message: bytes):
 
 
 def otp_hash(booking_id, code):
-    # keyed hash: a plain SHA-256 of six digits can be guessed from the database
     return hmac_hex(settings.otp_secret, f"{booking_id}|{code}".encode())
 
 
@@ -74,7 +73,6 @@ def create_order(booking_id, amount):
 
 
 def activate(conn, order_id, payment_id, source):
-    # safe to call twice: checkout and webhook both report the same payment
     booking = conn.execute(
         "update bookings set status='active', razorpay_payment_id=%s, starts_at=now(), "
         "ends_at=now() + make_interval(hours => hours) "
@@ -97,7 +95,6 @@ def confirm_and_issue_otp(booking_id, order_id, payment_id, source):
         if conn.execute("select 1 from unlock_events where booking_id=%s and acked_at is not null",
                         (booking_id,)).fetchone():
             raise HTTPException(409, "Door already unlocked for this payment")
-        # failed_attempts is deliberately kept, so a new code cannot clear a lockout
         conn.execute(
             "insert into access_codes (booking_id, code_hash, expires_at) "
             "values (%s,%s, now() + interval '10 minutes') on conflict (booking_id) do update "
@@ -159,8 +156,6 @@ def unlock(booking_id: uuid.UUID, data: UnlockIn):
     if (not mqtt_worker.client.is_connected()
             or mqtt_worker.device_status.get(CHAMBER_ID) == "offline"):
         raise HTTPException(503, "Chamber is offline, try again")
-
-    # errors are raised after the block, otherwise the rollback would undo the attempt count
     error = None
     cmd_id = uuid.uuid4().hex
     with db.pool.connection() as conn:
@@ -186,7 +181,6 @@ def unlock(booking_id: uuid.UUID, data: UnlockIn):
     if error:
         raise HTTPException(*error)
 
-    # the row is committed before publishing, so a fast ACK always finds it
     if not mqtt_worker.send_unlock(CHAMBER_ID, cmd_id):
         with db.pool.connection() as conn:
             conn.execute("update access_codes set used_at=null where booking_id=%s", (booking_id,))

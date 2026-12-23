@@ -17,7 +17,6 @@ device_status = {}
 
 
 def compute_hash(chamber_id, r):
-    # field order and formatting must match buildReading() in sketch.ino
     fields = [chamber_id, r["epoch"], r["seq"], r["ts"], r["temp"], r["humidity"],
               int(r["door_open"]), int(r["mains_ok"]), r["prev_hash"]]
     return hashlib.sha256("|".join(str(f) for f in fields).encode()).hexdigest()
@@ -90,7 +89,6 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, msg):
-    # an uncaught error here would kill the MQTT thread
     try:
         _, chamber_id, kind = msg.topic.split("/")
         if kind == "telemetry":
