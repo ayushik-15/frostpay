@@ -1,0 +1,233 @@
+import hashlib
+import threading
+import time
+import uuid
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+import init_db
+from app import judge, mqtt_worker
+from app.config import settings
+from app.main import app
+
+CH = "CH-04"
+NOW = int(time.time())
+
+
+# ---------- pure logic ----------
+
+def r(ts, temp=12.0, door=0, mains=1):
+    return {"seq": ts, "ts": ts, "temp": temp, "door_open": door, "mains_ok": mains}
+
+
+def newest_first(rows):
+    return list(reversed(rows))
+
+
+def test_breach_window_stops_at_first_normal_reading():
+    rows = newest_first([r(0, 4), r(3, 12), r(6, 12), r(9, 12)])
+    assert [x["ts"] for x in judge.breach_window(rows, 8.0)] == [9, 6, 3]
+    assert judge.breach_window(newest_first([r(0, 12), r(3, 4)]), 8.0) == []
+
+
+def test_decide_needs_sustained_breach():
+    w = newest_first([r(0), r(10), r(19)])
+    assert judge.decide(w, 0, [], 20) is None
+    assert judge.decide(newest_first([r(0), r(20)]), 0, [], 20)[0] == "operator"
+
+
+def test_decide_power_cut_beats_open_door():
+    w = newest_first([r(0, mains=0, door=1), r(30)])
+    assert judge.decide(w, 0, [5], 20)[:2] == ("operator", "Mains power was cut during the breach")
+
+
+def test_decide_user_fault_only_if_farmer_unlocked_recently():
+    w = newest_first([r(1000, door=1), r(1030, door=1)])
+    assert judge.decide(w, 0, [990], 20)[0] == "user"
+    assert judge.decide(w, 0, [1000 - 901], 20)[0] == "operator"  # unlock too long before
+    assert judge.decide(w, 0, [], 20)[0] == "operator"
+
+
+def test_decide_ignores_time_before_booking_started():
+    w = newest_first([r(0), r(100), r(110)])
+    assert judge.decide(w, 100, [], 20) is None  # only 10 s of the breach was inside the booking
+
+
+def test_refund_is_pro_rata_per_started_hour_and_capped():
+    b = {"amount_paise": 24000, "crates": 5, "rate_paise": 200}
+    assert judge.refund_paise(b, 1800) == 1000
+    assert judge.refund_paise(b, 3601) == 2000
+    assert judge.refund_paise({**b, "amount_paise": 1500}, 99999) == 1500
+
+
+# ---------- end to end against Postgres ----------
+
+class Chain:
+    def __init__(self, n):
+        self.epoch, self.seq, self.prev = NOW + n, 1, "0" * 64
+
+    def feed(self, ts, temp, door=0, mains=1):
+        rd = {"epoch": self.epoch, "seq": self.seq, "ts": ts, "temp": f"{temp:.1f}",
+              "humidity": "70.0", "door_open": door, "mains_ok": mains, "prev_hash": self.prev}
+        rd["hash"] = mqtt_worker.compute_hash(CH, rd)
+        rd["sig"] = mqtt_worker.sign(rd["hash"])
+        mqtt_worker.store_reading(CH, rd)
+        self.prev, self.seq = rd["hash"], self.seq + 1
+
+
+def breach(chain, start, seconds, **kw):
+    for t in range(0, seconds + 3, 3):
+        chain.feed(start + t, 12.0, **kw)
+
+
+def recover(chain, ts):
+    """End the outage so the next scenario starts from a healthy chamber (test clocks run ahead of real time)."""
+    for i in range(2):
+        chain.feed(ts + i * 3, 4.0)
+    time.sleep(0.6)
+
+
+def wait_for(fn, timeout=8):
+    end = time.time() + timeout
+    while time.time() < end:
+        value = fn()
+        if value:
+            return value
+        time.sleep(0.1)
+    return None
+
+
+@pytest.fixture(scope="module")
+def client():
+    init_db.main()
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("truncate refunds, fault_events, unlock_events, access_codes, payments, "
+                     "webhook_events, telemetry, bookings cascade")
+    with TestClient(app) as c:
+        yield c
+
+
+def new_booking(client, crates=5, hours=24):
+    b = client.post("/api/bookings", json={"farmer_name": "Ramesh", "crates": crates, "hours": hours}).json()
+    assert client.post(f"/api/bookings/{b['booking_id']}/mock-pay").status_code == 200
+    return b["booking_id"]
+
+
+def verdict(client, booking_id):
+    return wait_for(lambda: client.get(f"/api/bookings/{booking_id}/outcome").json()["verdict"])
+
+
+def ack_unlock(booking_id):
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("insert into unlock_events (booking_id, chamber_id, cmd_id, acked_at) "
+                     "values (%s,%s,%s,now())", (booking_id, CH, uuid.uuid4().hex))
+
+
+def test_power_cut_refunds_the_farmer_exactly_once(client):
+    bid = new_booking(client)
+    c = Chain(1)
+    for i in range(4):
+        c.feed(NOW + i * 3, 4.0)
+    breach(c, NOW + 12, 24, mains=0)
+    assert verdict(client, bid) == "operator"
+    out = wait_for(lambda: (o := client.get(f"/api/bookings/{bid}/outcome").json())["refund"]
+                   and o["refund"]["status"] == "processed" and o)
+    assert out["refund"]["amount_paise"] == 1000  # 5 crates x Rs2 x 1 started hour
+    assert out["refund"]["razorpay_refund_id"].startswith("rfnd_mock_")
+    assert "Mains" in out["fault"]["reason"]
+    for i in range(3):
+        c.feed(NOW + 60 + i * 3, 12.0, mains=0)
+    time.sleep(1)
+    recover(c, NOW + 80)
+    with psycopg.connect(settings.database_url) as conn:
+        assert conn.execute("select count(*) from refunds where booking_id=%s", (bid,)).fetchone()[0] == 1
+        assert conn.execute("select count(*) from fault_events where booking_id=%s", (bid,)).fetchone()[0] == 1
+
+
+def test_door_left_open_after_farmer_unlock_is_user_fault_no_refund(client):
+    bid = new_booking(client)
+    ack_unlock(bid)
+    c = Chain(2)
+    breach(c, NOW + 100, 24, door=1)
+    assert verdict(client, bid) == "user"
+    out = client.get(f"/api/bookings/{bid}/outcome").json()
+    assert out["refund"] is None and "left open" in out["fault"]["reason"]
+    recover(c, NOW + 150)
+
+
+def test_door_open_without_a_farmer_unlock_is_operator_fault(client):
+    bid = new_booking(client)
+    c = Chain(3)
+    breach(c, NOW + 200, 24, door=1)
+    assert verdict(client, bid) == "operator"
+    assert "no farmer unlock" in client.get(f"/api/bookings/{bid}/outcome").json()["fault"]["reason"]
+    recover(c, NOW + 250)
+
+
+def test_short_spike_gets_no_verdict(client):
+    bid = new_booking(client)
+    c = Chain(4)
+    breach(c, NOW + 300, 6)
+    for i in range(3):
+        c.feed(NOW + 312 + i * 3, 4.0)
+    time.sleep(1.5)
+    assert client.get(f"/api/bookings/{bid}/outcome").json()["verdict"] is None
+
+
+def test_refund_race_calls_razorpay_once(client, monkeypatch):
+    bid = new_booking(client)
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("update bookings set verdict='operator' where id=%s", (bid,))
+        conn.execute("insert into refunds (booking_id, amount_paise, status) values (%s,1000,'pending')", (bid,))
+    calls = []
+    monkeypatch.setattr(judge, "razorpay_refund", lambda *a: (time.sleep(0.3), calls.append(a), "rfnd_x")[2])
+    threads = [threading.Thread(target=judge.issue_refund, args=(uuid.UUID(bid),)) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(calls) == 1
+
+
+def test_failed_refund_can_be_retried(client, monkeypatch):
+    bid = new_booking(client)
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("insert into refunds (booking_id, amount_paise, status) values (%s,1000,'pending')", (bid,))
+
+    def boom(*a):
+        raise RuntimeError("razorpay down")
+    monkeypatch.setattr(judge, "razorpay_refund", boom)
+    assert judge.issue_refund(uuid.UUID(bid)) == "failed"
+    monkeypatch.undo()
+    assert client.post(f"/api/refunds/{bid}/retry").json()["status"] == "processed"
+
+
+def test_chain_endpoint_lets_a_browser_rebuild_every_hash(client):
+    data = client.get(f"/api/chambers/{CH}/chain?limit=50&epoch={NOW + 1}").json()
+    rows = data["readings"]
+    assert len(rows) > 10
+    for prev, row in zip(rows, rows[1:]):
+        pre = "|".join(str(x) for x in [CH, row["epoch"], row["seq"], row["ts"], row["temp"],
+                                        row["humidity"], row["door_open"], row["mains_ok"], row["prev_hash"]])
+        assert hashlib.sha256(pre.encode()).hexdigest() == row["hash"]
+        assert row["prev_hash"] == prev["hash"] and row["seq"] == prev["seq"] + 1
+
+
+def test_live_feed_snapshot_then_telemetry(client):
+    with client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        c = Chain(9)
+        c.feed(NOW + 900, 5.5)
+        seen = {}
+        for _ in range(6):
+            msg = ws.receive_json()
+            seen[msg["type"]] = msg["data"]
+            if "telemetry" in seen:
+                break
+        assert seen["telemetry"]["temp"] == 5.5 and seen["telemetry"]["door_open"] is False
+
+
+def test_lists_for_the_dashboards(client):
+    assert len(client.get(f"/api/chambers/{CH}/bookings").json()) >= 4
+    kinds = {e["kind"] for e in client.get(f"/api/chambers/{CH}/events").json()}
+    assert kinds == {"operator", "user"}

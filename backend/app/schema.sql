@@ -96,3 +96,6 @@ create table if not exists access_codes (
 
 alter table unlock_events add column if not exists cmd_id text;
 create unique index if not exists unlock_events_cmd_id on unlock_events (cmd_id);
+
+-- Milestone 4: the judge records one final verdict per booking
+alter table bookings add column if not exists verdict text;

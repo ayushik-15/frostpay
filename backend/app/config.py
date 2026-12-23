@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     razorpay_webhook_secret: str = ""
     razorpay_mock_mode: bool = False
     frontend_origin: str = "http://localhost:5173"
+    breach_seconds: int = 1800  # sustained time above the SLA before the judge acts (set ~20 for demos)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

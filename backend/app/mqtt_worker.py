@@ -7,7 +7,7 @@ import uuid
 
 import paho.mqtt.client as mqtt
 
-from . import db
+from . import db, judge, live
 from .config import settings
 
 log = logging.getLogger("uvicorn.error")
@@ -49,6 +49,13 @@ def store_reading(chamber_id, r):
     if cur.rowcount:
         log.info("seq=%s temp=%s door_open=%s mains_ok=%s linked=%s",
                  r["seq"], r["temp"], r["door_open"], r["mains_ok"], linked)
+        reading = {"chamber_id": chamber_id, "epoch": r["epoch"], "seq": r["seq"], "ts": r["ts"],
+                   "temp": float(r["temp"]), "humidity": float(r["humidity"]),
+                   "door_open": bool(r["door_open"]), "mains_ok": bool(r["mains_ok"]),
+                   "hash": r["hash"], "linked": linked}
+        live.chamber(chamber_id)["latest"] = reading
+        live.publish("telemetry", reading)
+        judge.submit(chamber_id)
 
 
 def send_unlock(chamber_id, cmd_id):
@@ -67,10 +74,13 @@ def record_ack(chamber_id, ack):
     if ack.get("status") != "UNLOCKED":
         return
     with db.pool.connection() as conn:
-        conn.execute("update unlock_events set acked_at=now() "
-                     "where cmd_id=%s and chamber_id=%s and acked_at is null",
-                     (ack.get("cmd_id"), chamber_id))
+        row = conn.execute("update unlock_events set acked_at=now() "
+                           "where cmd_id=%s and chamber_id=%s and acked_at is null "
+                           "returning booking_id", (ack.get("cmd_id"), chamber_id)).fetchone()
     log.info("unlock %s confirmed by %s", ack.get("cmd_id"), chamber_id)
+    if row:
+        live.publish("unlock", {"booking_id": row["booking_id"], "chamber_id": chamber_id,
+                                "cmd_id": ack.get("cmd_id")})
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
@@ -87,6 +97,8 @@ def on_message(client, userdata, msg):
             store_reading(chamber_id, json.loads(msg.payload))
         elif kind == "status":
             device_status[chamber_id] = msg.payload.decode()
+            live.chamber(chamber_id)["status"] = device_status[chamber_id]
+            live.publish("status", {"chamber_id": chamber_id, "status": device_status[chamber_id]})
         else:
             record_ack(chamber_id, json.loads(msg.payload))
     except Exception:
