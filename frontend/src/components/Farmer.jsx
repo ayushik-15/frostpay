@@ -38,7 +38,6 @@ export default function Farmer({ t, live, health, device }) {
     try {
       localStorage.setItem('frostpay', JSON.stringify(pass))
     } catch {
-      /* private mode */
     }
   }, [pass])
 
@@ -141,7 +140,6 @@ export default function Farmer({ t, live, health, device }) {
 
   return (
     <div className="grid items-start gap-5 lg:grid-cols-12">
-      {/* Left Column: Live Chamber Telemetry + SLA Guarantee */}
       <div className="space-y-4 lg:col-span-5">
         <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
           <div className={`px-6 py-7 text-center text-white transition-colors duration-300 ${tone}`}>
@@ -222,7 +220,6 @@ export default function Farmer({ t, live, health, device }) {
         </div>
       </div>
 
-      {/* Right Column: Booking, Escrow Payment, and OTP Unlock */}
       <div className="space-y-4 lg:col-span-7">
         {error != null && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-700">
@@ -231,7 +228,6 @@ export default function Farmer({ t, live, health, device }) {
         )}
 
         <div className="card space-y-5">
-          {/* 3-Step Workflow Strip */}
           <div className="grid grid-cols-3 gap-2">
             {steps.map((label, idx) => {
               const stepNum = idx + 1
@@ -361,7 +357,6 @@ export default function Farmer({ t, live, health, device }) {
                     </button>
                   </div>
 
-                  {/* Escrow vs Refund Split Meter */}
                   <div className="space-y-2 rounded-xl border border-slate-200 p-3.5">
                     <div className="flex h-3.5 overflow-hidden rounded-full bg-[#059669]">
                       <div
@@ -386,7 +381,6 @@ export default function Farmer({ t, live, health, device }) {
                     )}
                   </div>
 
-                  {/* OTP Unlock Controls */}
                   <div className="space-y-2.5">
                     <input
                       className="input text-center font-mono text-2xl tracking-widest"
