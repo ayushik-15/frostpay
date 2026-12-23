@@ -1,10 +1,61 @@
 @import "tailwindcss";
-@theme { --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", sans-serif; --font-mono: "JetBrains Mono", monospace; }
-body { background: #F4F6F9; color: #0F172A; }
-@layer components {
-  .card { @apply rounded-2xl bg-white p-5 shadow-sm border border-slate-200; }
-  .btn { @apply rounded-xl bg-[#0052FF] px-4 py-3 font-semibold text-white disabled:opacity-50; }
-  .input { @apply w-full rounded-lg border border-slate-300 px-3 py-2; }
-  .pill { @apply rounded-full bg-slate-100 px-3 py-1 text-sm font-semibold; }
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
-@media print { .no-print { display: none !important; } }
+
+body {
+  background-color: #f6f8fb;
+  background-image: radial-gradient(
+    circle at 50% 0%,
+    rgba(0, 82, 255, 0.055) 0%,
+    rgba(246, 248, 251, 0) 52%
+  );
+  color: #0f172a;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono,
+table,
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 transition-all duration-200;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -8px rgba(15, 23, 42, 0.06);
+  }
+
+  .card:hover {
+    @apply border-slate-300/90;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-[#0052FF] px-5 py-3 font-semibold text-white cursor-pointer transition-all duration-150 hover:bg-[#0044D6] active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-50;
+    box-shadow: 0 1px 2px rgba(0, 82, 255, 0.25), 0 4px 12px -2px rgba(0, 82, 255, 0.25);
+  }
+
+  .input {
+    @apply w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-slate-900 placeholder:text-slate-400 transition-all duration-150 focus:border-[#0052FF] focus:outline-none focus:ring-2 focus:ring-[#0052FF]/20;
+  }
+
+  .pill {
+    @apply inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-3.5 py-1.5 text-sm font-semibold text-slate-700 transition-all duration-150 hover:border-slate-300 hover:bg-slate-50 cursor-pointer;
+  }
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .card {
+    box-shadow: none !important;
+    border-color: #cbd5e1 !important;
+  }
+}
