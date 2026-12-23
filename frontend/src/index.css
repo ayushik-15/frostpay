@@ -1,0 +1,10 @@
+@import "tailwindcss";
+@theme { --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", sans-serif; --font-mono: "JetBrains Mono", monospace; }
+body { background: #F4F6F9; color: #0F172A; }
+@layer components {
+  .card { @apply rounded-2xl bg-white p-5 shadow-sm border border-slate-200; }
+  .btn { @apply rounded-xl bg-[#0052FF] px-4 py-3 font-semibold text-white disabled:opacity-50; }
+  .input { @apply w-full rounded-lg border border-slate-300 px-3 py-2; }
+  .pill { @apply rounded-full bg-slate-100 px-3 py-1 text-sm font-semibold; }
+}
+@media print { .no-print { display: none !important; } }
